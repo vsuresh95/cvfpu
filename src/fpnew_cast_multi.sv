@@ -82,16 +82,21 @@ module fpnew_cast_multi #(
                             : (PipeConfig == fpnew_pkg::DISTRIBUTED
                                ? ((NumPipeRegs + 1) / 3) // Second to get distributed regs
                                : 0); // no regs here otherwise
-  localparam NUM_MID_REGS = PipeConfig == fpnew_pkg::INSIDE
+  localparam NUM_MID_ALL = PipeConfig == fpnew_pkg::INSIDE
                           ? NumPipeRegs
                           : (PipeConfig == fpnew_pkg::DISTRIBUTED
                              ? ((NumPipeRegs + 2) / 3) // First to get distributed regs
                              : 0); // no regs here otherwise
-  localparam NUM_OUT_REGS = PipeConfig == fpnew_pkg::AFTER
+  localparam NUM_OUT_ALL = PipeConfig == fpnew_pkg::AFTER
                             ? NumPipeRegs
                             : (PipeConfig == fpnew_pkg::DISTRIBUTED
                                ? (NumPipeRegs / 3) // Last to get distributed regs
                                : 0); // no regs here otherwise
+  // one middle register, or else one output register, moves in front of the rounding
+  localparam PRE_RND_MID = (NUM_MID_ALL > 1);
+  localparam PRE_RND_REG = PRE_RND_MID || (NUM_OUT_ALL > 0);
+  localparam NUM_MID_REGS = NUM_MID_ALL - PRE_RND_MID;
+  localparam NUM_OUT_REGS = NUM_OUT_ALL - (PRE_RND_REG && !PRE_RND_MID);
 
   // ---------------
   // Input pipeline
@@ -477,6 +482,19 @@ module fpnew_cast_multi #(
   // select RS bits for destination operation
   assign round_sticky_bits = dst_is_int_q ? int_round_sticky_bits : fp_round_sticky_bits;
 
+  // Pre-round register signals
+  logic                      pr_valid, pr_of_before_round, pr_input_sign_q, pr_src_is_int_q, pr_dst_is_int_q, pr_mant_is_zero_q, pr_op_mod_q2;
+  logic [INT_EXP_WIDTH-1:0]  pr_final_exp;
+  logic [MAX_INT_WIDTH-1:0]  pr_final_int;
+  logic [SUPER_MAN_BITS-1:0] pr_final_mant;
+  logic [1:0]                pr_fp_round_sticky_bits, pr_int_round_sticky_bits, pr_round_sticky_bits;
+  fpnew_pkg::fp_info_t       pr_info_q;
+  fpnew_pkg::roundmode_e     pr_rnd_mode_q;
+  fpnew_pkg::fp_format_e     pr_dst_fmt_q2;
+  fpnew_pkg::int_format_e    pr_int_fmt_q2;
+  TagType                    pr_tag;
+  AuxType                    pr_aux;
+
   // ----------------------------
   // Rounding and classification
   // ----------------------------
@@ -506,7 +524,7 @@ module fpnew_cast_multi #(
 
     if (FpFmtConfig[fmt]) begin : active_format
       always_comb begin : assemble_result
-        fmt_pre_round_abs[fmt] = {final_exp[EXP_BITS-1:0], final_mant[MAN_BITS-1:0]}; // 0-extend
+        fmt_pre_round_abs[fmt] = {pr_final_exp[EXP_BITS-1:0], pr_final_mant[MAN_BITS-1:0]}; // 0-extend
       end
     end else begin : inactive_format
       assign fmt_pre_round_abs[fmt] = '{default: fpnew_pkg::DONT_CARE};
@@ -521,8 +539,8 @@ module fpnew_cast_multi #(
     if (IntFmtConfig[ifmt]) begin : active_format
       always_comb begin : assemble_result
         // sign-extend reusult
-        ifmt_pre_round_abs[ifmt]                = '{default: final_int[INT_WIDTH-1]};
-        ifmt_pre_round_abs[ifmt][INT_WIDTH-1:0] = final_int[INT_WIDTH-1:0];
+        ifmt_pre_round_abs[ifmt]                = '{default: pr_final_int[INT_WIDTH-1]};
+        ifmt_pre_round_abs[ifmt][INT_WIDTH-1:0] = pr_final_int[INT_WIDTH-1:0];
       end
     end else begin : inactive_format
       assign ifmt_pre_round_abs[ifmt] = '{default: fpnew_pkg::DONT_CARE};
@@ -530,15 +548,15 @@ module fpnew_cast_multi #(
   end
 
   // Select output with destination format and operation
-  assign pre_round_abs = dst_is_int_q ? ifmt_pre_round_abs[int_fmt_q2] : fmt_pre_round_abs[dst_fmt_q2];
+  assign pre_round_abs = pr_dst_is_int_q ? ifmt_pre_round_abs[pr_int_fmt_q2] : fmt_pre_round_abs[pr_dst_fmt_q2];
 
   fpnew_rounding #(
     .AbsWidth ( WIDTH )
   ) i_fpnew_rounding (
     .abs_value_i             ( pre_round_abs     ),
-    .sign_i                  ( input_sign_q      ), // source format
-    .round_sticky_bits_i     ( round_sticky_bits ),
-    .rnd_mode_i              ( rnd_mode_q        ),
+    .sign_i                  ( pr_input_sign_q      ), // source format
+    .round_sticky_bits_i     ( pr_round_sticky_bits ),
+    .rnd_mode_i              ( pr_rnd_mode_q        ),
     .effective_subtraction_i ( 1'b0              ), // no operation happened
     .abs_rounded_o           ( rounded_abs       ),
     .sign_o                  ( rounded_sign      ),
@@ -562,7 +580,7 @@ module fpnew_cast_multi #(
 
         // Assemble regular result, nan box short ones. Int zeroes need to be detected`
         fmt_result[fmt]               = '1;
-        fmt_result[fmt][FP_WIDTH-1:0] = src_is_int_q & mant_is_zero_q
+        fmt_result[fmt][FP_WIDTH-1:0] = pr_src_is_int_q & pr_mant_is_zero_q
                                         ? '0
                                         : {rounded_sign, rounded_abs[EXP_BITS+MAN_BITS-1:0]};
       end
@@ -574,8 +592,8 @@ module fpnew_cast_multi #(
   end
 
   // Classification after rounding select by destination format
-  assign uf_after_round = fmt_uf_after_round[dst_fmt_q2];
-  assign of_after_round = fmt_of_after_round[dst_fmt_q2];
+  assign uf_after_round = fmt_uf_after_round[pr_dst_fmt_q2];
+  assign of_after_round = fmt_of_after_round[pr_dst_fmt_q2];
 
   // Negative integer result needs to be brought into two's complement
   assign rounded_int_res      = rounded_sign ? unsigned'(-rounded_abs) : rounded_abs;
@@ -603,8 +621,8 @@ module fpnew_cast_multi #(
     if (FpFmtConfig[fmt]) begin : active_format
       always_comb begin : special_results
         logic [FP_WIDTH-1:0] special_res;
-        special_res = info_q.is_zero
-                      ? input_sign_q << FP_WIDTH-1 // signed zero
+        special_res = pr_info_q.is_zero
+                      ? pr_input_sign_q << FP_WIDTH-1 // signed zero
                       : {1'b0, QNAN_EXPONENT, QNAN_MANTISSA}; // qNaN
 
         // Initialize special result with ones (NaN-box)
@@ -617,15 +635,15 @@ module fpnew_cast_multi #(
   end
 
   // Detect special case from source format, I2F casts don't produce a special result
-  assign fp_result_is_special = ~src_is_int_q & (info_q.is_zero |
-                                                 info_q.is_nan |
-                                                 ~info_q.is_boxed);
+  assign fp_result_is_special = ~pr_src_is_int_q & (pr_info_q.is_zero |
+                                                 pr_info_q.is_nan |
+                                                 ~pr_info_q.is_boxed);
 
   // Signalling input NaNs raise invalid flag, otherwise no flags set
-  assign fp_special_status = '{NV: info_q.is_signalling, default: 1'b0};
+  assign fp_special_status = '{NV: pr_info_q.is_signalling, default: 1'b0};
 
   // Assemble result according to destination format
-  assign fp_special_result = fmt_special_result[dst_fmt_q2]; // destination format
+  assign fp_special_result = fmt_special_result[pr_dst_fmt_q2]; // destination format
 
   // --------------------------
   // INT Special case handling
@@ -647,10 +665,10 @@ module fpnew_cast_multi #(
 
         // Default is overflow to positive max, which is 2**INT_WIDTH-1 or 2**(INT_WIDTH-1)-1
         special_res[INT_WIDTH-2:0] = '1;       // alone yields 2**(INT_WIDTH-1)-1
-        special_res[INT_WIDTH-1]   = op_mod_q2; // for unsigned casts yields 2**INT_WIDTH-1
+        special_res[INT_WIDTH-1]   = pr_op_mod_q2; // for unsigned casts yields 2**INT_WIDTH-1
 
         // Negative special case (except for nans) tie to -max or 0
-        if (input_sign_q && !info_q.is_nan)
+        if (pr_input_sign_q && !pr_info_q.is_nan)
           special_res = ~special_res;
 
         // Initialize special result with sign-extension
@@ -663,15 +681,15 @@ module fpnew_cast_multi #(
   end
 
   // Detect special case from source format (inf, nan, overflow, nan-boxing or negative unsigned)
-  assign int_result_is_special = info_q.is_nan | info_q.is_inf |
-                                 of_before_round | ~info_q.is_boxed |
-                                 (input_sign_q & op_mod_q2 & ~rounded_int_res_zero);
+  assign int_result_is_special = pr_info_q.is_nan | pr_info_q.is_inf |
+                                 pr_of_before_round | ~pr_info_q.is_boxed |
+                                 (pr_input_sign_q & pr_op_mod_q2 & ~rounded_int_res_zero);
 
   // All integer special cases are invalid
   assign int_special_status = '{NV: 1'b1, default: 1'b0};
 
   // Assemble result according to destination format
-  assign int_special_result = ifmt_special_result[int_fmt_q2]; // destination format
+  assign int_special_result = ifmt_special_result[pr_int_fmt_q2]; // destination format
 
   // -----------------
   // Result selection
@@ -681,15 +699,15 @@ module fpnew_cast_multi #(
   logic [WIDTH-1:0]   fp_result, int_result;
   fpnew_pkg::status_t fp_status, int_status;
 
-  assign fp_regular_status.NV = src_is_int_q & (of_before_round | of_after_round); // overflow is invalid for I2F casts
+  assign fp_regular_status.NV = pr_src_is_int_q & (pr_of_before_round | of_after_round); // overflow is invalid for I2F casts
   assign fp_regular_status.DZ = 1'b0; // no divisions
-  assign fp_regular_status.OF = ~src_is_int_q & (~info_q.is_inf & (of_before_round | of_after_round)); // inf casts no OF
+  assign fp_regular_status.OF = ~pr_src_is_int_q & (~pr_info_q.is_inf & (pr_of_before_round | of_after_round)); // inf casts no OF
   assign fp_regular_status.UF = uf_after_round & fp_regular_status.NX;
-  assign fp_regular_status.NX = src_is_int_q ? (| fp_round_sticky_bits) // overflow is invalid in i2f
-            : (| fp_round_sticky_bits) | (~info_q.is_inf & (of_before_round | of_after_round));
-  assign int_regular_status = '{NX: (| int_round_sticky_bits), default: 1'b0};
+  assign fp_regular_status.NX = pr_src_is_int_q ? (| pr_fp_round_sticky_bits) // overflow is invalid in i2f
+            : (| pr_fp_round_sticky_bits) | (~pr_info_q.is_inf & (pr_of_before_round | of_after_round));
+  assign int_regular_status = '{NX: (| pr_int_round_sticky_bits), default: 1'b0};
 
-  assign fp_result  = fp_result_is_special  ? fp_special_result  : fmt_result[dst_fmt_q2];
+  assign fp_result  = fp_result_is_special  ? fp_special_result  : fmt_result[pr_dst_fmt_q2];
   assign fp_status  = fp_result_is_special  ? fp_special_status  : fp_regular_status;
   assign int_result = int_result_is_special ? int_special_result : rounded_int_res;
   assign int_status = int_result_is_special ? int_special_status : int_regular_status;
@@ -700,11 +718,11 @@ module fpnew_cast_multi #(
   logic               extension_bit;
 
   // Select output depending on special case detection
-  assign result_d = dst_is_int_q ? int_result : fp_result;
-  assign status_d = dst_is_int_q ? int_status : fp_status;
+  assign result_d = pr_dst_is_int_q ? int_result : fp_result;
+  assign status_d = pr_dst_is_int_q ? int_status : fp_status;
 
   // MSB of int result decides extension, otherwise NaN box
-  assign extension_bit = dst_is_int_q ? int_result[WIDTH-1] : 1'b1;
+  assign extension_bit = pr_dst_is_int_q ? int_result[WIDTH-1] : 1'b1;
 
   // ----------------
   // Output Pipeline
@@ -719,15 +737,60 @@ module fpnew_cast_multi #(
   // Ready signal is combinatorial for all stages
   logic [0:NUM_OUT_REGS] out_pipe_ready;
 
+  if (PRE_RND_REG) begin : gen_pre_round
+    logic reg_ena;
+    assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0] | ~pr_valid;
+    `FFLARNC(pr_valid, mid_pipe_valid_q[NUM_MID_REGS], mid_pipe_ready[NUM_MID_REGS], flush_i, 1'b0, clk_i, rst_ni)
+    assign reg_ena = mid_pipe_ready[NUM_MID_REGS] & mid_pipe_valid_q[NUM_MID_REGS];
+    `FFL(pr_final_exp, final_exp, reg_ena, '0)
+    `FFL(pr_final_int, final_int, reg_ena, '0)
+    `FFL(pr_final_mant, final_mant, reg_ena, '0)
+    `FFL(pr_fp_round_sticky_bits, fp_round_sticky_bits, reg_ena, '0)
+    `FFL(pr_int_round_sticky_bits, int_round_sticky_bits, reg_ena, '0)
+    `FFL(pr_of_before_round, of_before_round, reg_ena, '0)
+    `FFL(pr_round_sticky_bits, round_sticky_bits, reg_ena, '0)
+    `FFL(pr_input_sign_q, input_sign_q, reg_ena, '0)
+    `FFL(pr_src_is_int_q, src_is_int_q, reg_ena, '0)
+    `FFL(pr_dst_fmt_q2, dst_fmt_q2, reg_ena, fpnew_pkg::fp_format_e'(0))
+    `FFL(pr_dst_is_int_q, dst_is_int_q, reg_ena, '0)
+    `FFL(pr_info_q, info_q, reg_ena, '0)
+    `FFL(pr_int_fmt_q2, int_fmt_q2, reg_ena, fpnew_pkg::int_format_e'(0))
+    `FFL(pr_mant_is_zero_q, mant_is_zero_q, reg_ena, '0)
+    `FFL(pr_op_mod_q2, op_mod_q2, reg_ena, '0)
+    `FFL(pr_rnd_mode_q, rnd_mode_q, reg_ena, fpnew_pkg::RNE)
+    `FFL(pr_tag, mid_pipe_tag_q[NUM_MID_REGS], reg_ena, TagType'('0))
+    `FFL(pr_aux, mid_pipe_aux_q[NUM_MID_REGS], reg_ena, AuxType'('0))
+  end else begin : gen_no_pre_round
+    assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0];
+    assign pr_valid = mid_pipe_valid_q[NUM_MID_REGS];
+    assign pr_final_exp = final_exp;
+    assign pr_final_int = final_int;
+    assign pr_final_mant = final_mant;
+    assign pr_fp_round_sticky_bits = fp_round_sticky_bits;
+    assign pr_int_round_sticky_bits = int_round_sticky_bits;
+    assign pr_of_before_round = of_before_round;
+    assign pr_round_sticky_bits = round_sticky_bits;
+    assign pr_input_sign_q = input_sign_q;
+    assign pr_src_is_int_q = src_is_int_q;
+    assign pr_dst_fmt_q2 = dst_fmt_q2;
+    assign pr_dst_is_int_q = dst_is_int_q;
+    assign pr_info_q = info_q;
+    assign pr_int_fmt_q2 = int_fmt_q2;
+    assign pr_mant_is_zero_q = mant_is_zero_q;
+    assign pr_op_mod_q2 = op_mod_q2;
+    assign pr_rnd_mode_q = rnd_mode_q;
+    assign pr_tag = mid_pipe_tag_q[NUM_MID_REGS];
+    assign pr_aux = mid_pipe_aux_q[NUM_MID_REGS];
+  end
+
   // Input stage: First element of pipeline is taken from inputs
   assign out_pipe_result_q[0]  = result_d;
   assign out_pipe_status_q[0]  = status_d;
   assign out_pipe_ext_bit_q[0] = extension_bit;
-  assign out_pipe_tag_q[0]     = mid_pipe_tag_q[NUM_MID_REGS];
-  assign out_pipe_aux_q[0]     = mid_pipe_aux_q[NUM_MID_REGS];
-  assign out_pipe_valid_q[0]   = mid_pipe_valid_q[NUM_MID_REGS];
+  assign out_pipe_tag_q[0]     = pr_tag;
+  assign out_pipe_aux_q[0]     = pr_aux;
+  assign out_pipe_valid_q[0]   = pr_valid;
   // Input stage: Propagate pipeline ready signal to inside pipe
-  assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0];
   // Generate the register stages
   for (genvar i = 0; i < NUM_OUT_REGS; i++) begin : gen_output_pipeline
     // Internal register enable for this stage
@@ -756,5 +819,5 @@ module fpnew_cast_multi #(
   assign tag_o           = out_pipe_tag_q[NUM_OUT_REGS];
   assign aux_o           = out_pipe_aux_q[NUM_OUT_REGS];
   assign out_valid_o     = out_pipe_valid_q[NUM_OUT_REGS];
-  assign busy_o          = (| {inp_pipe_valid_q, mid_pipe_valid_q, out_pipe_valid_q});
+  assign busy_o          = (| {inp_pipe_valid_q, mid_pipe_valid_q, pr_valid, out_pipe_valid_q});
 endmodule

@@ -72,16 +72,22 @@ module fpnew_fma #(
                             : (PipeConfig == fpnew_pkg::DISTRIBUTED
                                ? ((NumPipeRegs + 1) / 3) // Second to get distributed regs
                                : 0); // no regs here otherwise
-  localparam NUM_MID_REGS = PipeConfig == fpnew_pkg::INSIDE
+  localparam NUM_MID_ALL = PipeConfig == fpnew_pkg::INSIDE
                           ? NumPipeRegs
                           : (PipeConfig == fpnew_pkg::DISTRIBUTED
                              ? ((NumPipeRegs + 2) / 3) // First to get distributed regs
                              : 0); // no regs here otherwise
-  localparam NUM_OUT_REGS = PipeConfig == fpnew_pkg::AFTER
+  // one middle register moves in front of the adder
+  localparam PRE_ADD_REG = (NUM_MID_ALL > 0);
+  localparam NUM_MID_REGS = NUM_MID_ALL - PRE_ADD_REG;
+  localparam NUM_OUT_ALL = PipeConfig == fpnew_pkg::AFTER
                             ? NumPipeRegs
                             : (PipeConfig == fpnew_pkg::DISTRIBUTED
                                ? (NumPipeRegs / 3) // Last to get distributed regs
                                : 0); // no regs here otherwise
+  // one output register moves in front of the rounding
+  localparam PRE_RND_REG = (NUM_OUT_ALL > 0);
+  localparam NUM_OUT_REGS = NUM_OUT_ALL - PRE_RND_REG;
 
   // ----------------
   // Type definition
@@ -346,12 +352,30 @@ module fpnew_fma #(
   assign {addend_after_shift, addend_sticky_bits} =
       (mantissa_c << (3 * PRECISION_BITS + 4)) >> addend_shamt;
 
-  assign sticky_before_add     = (| addend_sticky_bits);
+  // sticky from the addend trailing-zero count and the shift amount
+  logic [$clog2(PRECISION_BITS)-1:0] addend_tz;
+  logic                              addend_tz_empty;
+  lzc #(.WIDTH(PRECISION_BITS), .MODE(0)) i_addend_tz (.in_i(mantissa_c), .cnt_o(addend_tz), .empty_o(addend_tz_empty));
+  assign sticky_before_add     = ~addend_tz_empty & (int'(addend_shamt) > 2 * PRECISION_BITS + 4 + int'(addend_tz));
   // assign addend_after_shift[0] = sticky_before_add;
 
   // In case of a subtraction, the addend is inverted
   assign addend_shifted  = (effective_subtraction) ? ~addend_after_shift : addend_after_shift;
   assign inject_carry_in = effective_subtraction & ~sticky_before_add;
+
+  // ---------------
+  // Pre-add register
+  // ---------------
+  logic                          pa_valid, pa_eff_sub, pa_sticky, pa_carry_in, pa_tent_sign, pa_res_is_spec;
+  logic signed [EXP_WIDTH-1:0]   pa_exp_prod, pa_exp_diff, pa_tent_exp;
+  logic [SHIFT_AMOUNT_WIDTH-1:0] pa_add_shamt;
+  logic [3*PRECISION_BITS+3:0]   pa_product, pa_addend;
+  fpnew_pkg::roundmode_e         pa_rnd_mode;
+  fp_t                           pa_spec_res;
+  fpnew_pkg::status_t            pa_spec_stat;
+  TagType                        pa_tag;
+  AuxType                        pa_aux;
+
 
   // ------
   // Adder
@@ -362,16 +386,16 @@ module fpnew_fma #(
   logic                        final_sign;
 
   //Mantissa adder (ab+c). In normal addition, it cannot overflow.
-  assign sum_raw = product_shifted + addend_shifted + inject_carry_in;
+  assign sum_raw = pa_product + pa_addend + pa_carry_in;
   assign sum_carry = sum_raw[3*PRECISION_BITS+4];
 
   // Complement negative sum (can only happen in subtraction -> overflows for positive results)
-  assign sum        = (effective_subtraction && ~sum_carry) ? -sum_raw : sum_raw;
+  assign sum        = (pa_eff_sub && ~sum_carry) ? -sum_raw : sum_raw;
 
   // In case of a mispredicted subtraction result, do a sign flip
-  assign final_sign = (effective_subtraction && (sum_carry == tentative_sign))
+  assign final_sign = (pa_eff_sub && (sum_carry == pa_tent_sign))
                       ? 1'b1
-                      : (effective_subtraction ? 1'b0 : tentative_sign);
+                      : (pa_eff_sub ? 1'b0 : pa_tent_sign);
 
   // ---------------
   // Internal pipeline
@@ -408,24 +432,64 @@ module fpnew_fma #(
   // Ready signal is combinatorial for all stages
   logic [0:NUM_MID_REGS] mid_pipe_ready;
 
+  if (PRE_ADD_REG) begin : gen_pre_add
+    logic reg_ena;
+    assign inp_pipe_ready[NUM_INP_REGS] = mid_pipe_ready[0] | ~pa_valid;
+    `FFLARNC(pa_valid, inp_pipe_valid_q[NUM_INP_REGS], inp_pipe_ready[NUM_INP_REGS], flush_i, 1'b0, clk_i, rst_ni)
+    assign reg_ena = inp_pipe_ready[NUM_INP_REGS] & inp_pipe_valid_q[NUM_INP_REGS];
+    `FFL(pa_eff_sub,     effective_subtraction,              reg_ena, '0)
+    `FFL(pa_sticky,      sticky_before_add,                  reg_ena, '0)
+    `FFL(pa_carry_in,    inject_carry_in,                    reg_ena, '0)
+    `FFL(pa_tent_sign,   tentative_sign,                     reg_ena, '0)
+    `FFL(pa_res_is_spec, result_is_special,                  reg_ena, '0)
+    `FFL(pa_exp_prod,    exponent_product,                   reg_ena, '0)
+    `FFL(pa_exp_diff,    exponent_difference,                reg_ena, '0)
+    `FFL(pa_tent_exp,    tentative_exponent,                 reg_ena, '0)
+    `FFL(pa_add_shamt,   addend_shamt,                       reg_ena, '0)
+    `FFL(pa_product,     product_shifted,                    reg_ena, '0)
+    `FFL(pa_addend,      addend_shifted,                     reg_ena, '0)
+    `FFL(pa_rnd_mode,    inp_pipe_rnd_mode_q[NUM_INP_REGS],  reg_ena, fpnew_pkg::RNE)
+    `FFL(pa_spec_res,    special_result,                     reg_ena, '0)
+    `FFL(pa_spec_stat,   special_status,                     reg_ena, '0)
+    `FFL(pa_tag,         inp_pipe_tag_q[NUM_INP_REGS],       reg_ena, TagType'('0))
+    `FFL(pa_aux,         inp_pipe_aux_q[NUM_INP_REGS],       reg_ena, AuxType'('0))
+  end else begin : gen_no_pre_add
+    assign inp_pipe_ready[NUM_INP_REGS] = mid_pipe_ready[0];
+    assign pa_valid       = inp_pipe_valid_q[NUM_INP_REGS];
+    assign pa_eff_sub     = effective_subtraction;
+    assign pa_sticky      = sticky_before_add;
+    assign pa_carry_in    = inject_carry_in;
+    assign pa_tent_sign   = tentative_sign;
+    assign pa_res_is_spec = result_is_special;
+    assign pa_exp_prod    = exponent_product;
+    assign pa_exp_diff    = exponent_difference;
+    assign pa_tent_exp    = tentative_exponent;
+    assign pa_add_shamt   = addend_shamt;
+    assign pa_product     = product_shifted;
+    assign pa_addend      = addend_shifted;
+    assign pa_rnd_mode    = inp_pipe_rnd_mode_q[NUM_INP_REGS];
+    assign pa_spec_res    = special_result;
+    assign pa_spec_stat   = special_status;
+    assign pa_tag         = inp_pipe_tag_q[NUM_INP_REGS];
+    assign pa_aux         = inp_pipe_aux_q[NUM_INP_REGS];
+  end
+
   // Input stage: First element of pipeline is taken from upstream logic
-  assign mid_pipe_eff_sub_q[0]     = effective_subtraction;
-  assign mid_pipe_exp_prod_q[0]    = exponent_product;
-  assign mid_pipe_exp_diff_q[0]    = exponent_difference;
-  assign mid_pipe_tent_exp_q[0]    = tentative_exponent;
-  assign mid_pipe_add_shamt_q[0]   = addend_shamt;
-  assign mid_pipe_sticky_q[0]      = sticky_before_add;
+  assign mid_pipe_eff_sub_q[0]     = pa_eff_sub;
+  assign mid_pipe_exp_prod_q[0]    = pa_exp_prod;
+  assign mid_pipe_exp_diff_q[0]    = pa_exp_diff;
+  assign mid_pipe_tent_exp_q[0]    = pa_tent_exp;
+  assign mid_pipe_add_shamt_q[0]   = pa_add_shamt;
+  assign mid_pipe_sticky_q[0]      = pa_sticky;
   assign mid_pipe_sum_q[0]         = sum;
   assign mid_pipe_final_sign_q[0]  = final_sign;
-  assign mid_pipe_rnd_mode_q[0]    = inp_pipe_rnd_mode_q[NUM_INP_REGS];
-  assign mid_pipe_res_is_spec_q[0] = result_is_special;
-  assign mid_pipe_spec_res_q[0]    = special_result;
-  assign mid_pipe_spec_stat_q[0]   = special_status;
-  assign mid_pipe_tag_q[0]         = inp_pipe_tag_q[NUM_INP_REGS];
-  assign mid_pipe_aux_q[0]         = inp_pipe_aux_q[NUM_INP_REGS];
-  assign mid_pipe_valid_q[0]       = inp_pipe_valid_q[NUM_INP_REGS];
-  // Input stage: Propagate pipeline ready signal to input pipe
-  assign inp_pipe_ready[NUM_INP_REGS] = mid_pipe_ready[0];
+  assign mid_pipe_rnd_mode_q[0]    = pa_rnd_mode;
+  assign mid_pipe_res_is_spec_q[0] = pa_res_is_spec;
+  assign mid_pipe_spec_res_q[0]    = pa_spec_res;
+  assign mid_pipe_spec_stat_q[0]   = pa_spec_stat;
+  assign mid_pipe_tag_q[0]         = pa_tag;
+  assign mid_pipe_aux_q[0]         = pa_aux;
+  assign mid_pipe_valid_q[0]       = pa_valid;
 
   // Generate the register stages
   for (genvar i = 0; i < NUM_MID_REGS; i++) begin : gen_inside_pipeline
@@ -553,6 +617,16 @@ module fpnew_fma #(
   // Update the sticky bit with the shifted-out bits
   assign sticky_after_norm = (| {sum_sticky_bits}) | sticky_before_add_q;
 
+  // Pre-round register signals
+  logic                        pr_valid, pr_sticky, pr_sign, pr_eff_sub, pr_res_is_spec;
+  logic [PRECISION_BITS:0]     pr_mant;
+  logic signed [EXP_WIDTH-1:0] pr_exp;
+  fpnew_pkg::roundmode_e       pr_rnd_mode;
+  fp_t                         pr_spec_res;
+  fpnew_pkg::status_t          pr_spec_stat;
+  TagType                      pr_tag;
+  AuxType                      pr_aux;
+
   // ----------------------------
   // Rounding and classification
   // ----------------------------
@@ -570,17 +644,17 @@ module fpnew_fma #(
   logic [EXP_BITS+MAN_BITS-1:0] rounded_abs; // absolute value of result after rounding
 
   // Classification before round. RISC-V mandates checking underflow AFTER rounding!
-  assign of_before_round = final_exponent >= 2**(EXP_BITS)-1; // infinity exponent is all ones
-  assign uf_before_round = final_exponent == 0;               // exponent for subnormals capped to 0
+  assign of_before_round = pr_exp >= 2**(EXP_BITS)-1; // infinity exponent is all ones
+  assign uf_before_round = pr_exp == 0;               // exponent for subnormals capped to 0
 
   // Assemble result before rounding. In case of overflow, the largest normal value is set.
-  assign pre_round_sign     = final_sign_q;
-  assign pre_round_exponent = (of_before_round) ? 2**EXP_BITS-2 : unsigned'(final_exponent[EXP_BITS-1:0]);
-  assign pre_round_mantissa = (of_before_round) ? '1 : final_mantissa[MAN_BITS:1]; // bit 0 is R bit
+  assign pre_round_sign     = pr_sign;
+  assign pre_round_exponent = (of_before_round) ? 2**EXP_BITS-2 : unsigned'(pr_exp[EXP_BITS-1:0]);
+  assign pre_round_mantissa = (of_before_round) ? '1 : pr_mant[MAN_BITS:1]; // bit 0 is R bit
   assign pre_round_abs      = {pre_round_exponent, pre_round_mantissa};
 
   // In case of overflow, the round and sticky bits are set for proper rounding
-  assign round_sticky_bits  = (of_before_round) ? 2'b11 : {final_mantissa[0], sticky_after_norm};
+  assign round_sticky_bits  = (of_before_round) ? 2'b11 : {pr_mant[0], pr_sticky};
 
   // Perform the rounding
   fpnew_rounding #(
@@ -589,8 +663,8 @@ module fpnew_fma #(
     .abs_value_i             ( pre_round_abs           ),
     .sign_i                  ( pre_round_sign          ),
     .round_sticky_bits_i     ( round_sticky_bits       ),
-    .rnd_mode_i              ( rnd_mode_q              ),
-    .effective_subtraction_i ( effective_subtraction_q ),
+    .rnd_mode_i              ( pr_rnd_mode             ),
+    .effective_subtraction_i ( pr_eff_sub              ),
     .abs_rounded_o           ( rounded_abs             ),
     .sign_o                  ( rounded_sign            ),
     .exact_zero_o            ( result_zero             )
@@ -619,8 +693,8 @@ module fpnew_fma #(
   fpnew_pkg::status_t status_d;
 
   // Select output depending on special case detection
-  assign result_d = result_is_special_q ? special_result_q : regular_result;
-  assign status_d = result_is_special_q ? special_status_q : regular_status;
+  assign result_d = pr_res_is_spec ? pr_spec_res : regular_result;
+  assign status_d = pr_res_is_spec ? pr_spec_stat : regular_status;
 
   // ----------------
   // Output Pipeline
@@ -634,14 +708,45 @@ module fpnew_fma #(
   // Ready signal is combinatorial for all stages
   logic [0:NUM_OUT_REGS] out_pipe_ready;
 
+  if (PRE_RND_REG) begin : gen_pre_round
+    logic reg_ena;
+    assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0] | ~pr_valid;
+    `FFLARNC(pr_valid, mid_pipe_valid_q[NUM_MID_REGS], mid_pipe_ready[NUM_MID_REGS], flush_i, 1'b0, clk_i, rst_ni)
+    assign reg_ena = mid_pipe_ready[NUM_MID_REGS] & mid_pipe_valid_q[NUM_MID_REGS];
+    `FFL(pr_mant,        final_mantissa,                reg_ena, '0)
+    `FFL(pr_sticky,      sticky_after_norm,             reg_ena, '0)
+    `FFL(pr_exp,         final_exponent,                reg_ena, '0)
+    `FFL(pr_sign,        final_sign_q,                  reg_ena, '0)
+    `FFL(pr_eff_sub,     effective_subtraction_q,       reg_ena, '0)
+    `FFL(pr_rnd_mode,    rnd_mode_q,                    reg_ena, fpnew_pkg::RNE)
+    `FFL(pr_res_is_spec, result_is_special_q,           reg_ena, '0)
+    `FFL(pr_spec_res,    special_result_q,              reg_ena, '0)
+    `FFL(pr_spec_stat,   special_status_q,              reg_ena, '0)
+    `FFL(pr_tag,         mid_pipe_tag_q[NUM_MID_REGS],  reg_ena, TagType'('0))
+    `FFL(pr_aux,         mid_pipe_aux_q[NUM_MID_REGS],  reg_ena, AuxType'('0))
+  end else begin : gen_no_pre_round
+    assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0];
+    assign pr_valid       = mid_pipe_valid_q[NUM_MID_REGS];
+    assign pr_mant        = final_mantissa;
+    assign pr_sticky      = sticky_after_norm;
+    assign pr_exp         = final_exponent;
+    assign pr_sign        = final_sign_q;
+    assign pr_eff_sub     = effective_subtraction_q;
+    assign pr_rnd_mode    = rnd_mode_q;
+    assign pr_res_is_spec = result_is_special_q;
+    assign pr_spec_res    = special_result_q;
+    assign pr_spec_stat   = special_status_q;
+    assign pr_tag         = mid_pipe_tag_q[NUM_MID_REGS];
+    assign pr_aux         = mid_pipe_aux_q[NUM_MID_REGS];
+  end
+
   // Input stage: First element of pipeline is taken from inputs
   assign out_pipe_result_q[0] = result_d;
   assign out_pipe_status_q[0] = status_d;
-  assign out_pipe_tag_q[0]    = mid_pipe_tag_q[NUM_MID_REGS];
-  assign out_pipe_aux_q[0]    = mid_pipe_aux_q[NUM_MID_REGS];
-  assign out_pipe_valid_q[0]  = mid_pipe_valid_q[NUM_MID_REGS];
+  assign out_pipe_tag_q[0]    = pr_tag;
+  assign out_pipe_aux_q[0]    = pr_aux;
+  assign out_pipe_valid_q[0]  = pr_valid;
   // Input stage: Propagate pipeline ready signal to inside pipe
-  assign mid_pipe_ready[NUM_MID_REGS] = out_pipe_ready[0];
   // Generate the register stages
   for (genvar i = 0; i < NUM_OUT_REGS; i++) begin : gen_output_pipeline
     // Internal register enable for this stage
@@ -669,5 +774,5 @@ module fpnew_fma #(
   assign tag_o           = out_pipe_tag_q[NUM_OUT_REGS];
   assign aux_o           = out_pipe_aux_q[NUM_OUT_REGS];
   assign out_valid_o     = out_pipe_valid_q[NUM_OUT_REGS];
-  assign busy_o          = (| {inp_pipe_valid_q, mid_pipe_valid_q, out_pipe_valid_q});
+  assign busy_o          = (| {inp_pipe_valid_q, pa_valid, mid_pipe_valid_q, pr_valid, out_pipe_valid_q});
 endmodule
